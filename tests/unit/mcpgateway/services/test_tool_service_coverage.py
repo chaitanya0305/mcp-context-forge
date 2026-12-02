@@ -6301,58 +6301,81 @@ class TestUpdateToolBranches:
                 await tool_service.update_tool(db, "t1", tool_update)
 
     @pytest.mark.asyncio
-    async def test_update_tool_rename_with_divergent_custom_name(self, tool_service, mock_tool):
-        """When custom_name differs from name, renaming should check conflict against the existing custom_name (which won't change)."""
+    async def test_update_tool_rename_checks_conflict_for_new_custom_name(self, tool_service, mock_tool):
+        """A rename through name checks the conflict for the new custom_name, because the stored name derives from it."""
         tool = mock_tool
         tool.id = "t1"
-        tool.name = "internal_name"
-        tool.custom_name = "display_name"  # Diverges from name
+        tool.name = "get-user"
+        tool.custom_name = "get_user"
+        tool.gateway = None
+        tool.gateway_id = None
         tool.team_id = None
         tool.visibility = "public"
         tool.version = 1
 
-        # Rename the internal name — custom_name should stay "display_name"
-        tool_update = _make_tool_update(name="new_internal_name")
-
-        # A tool with custom_name "display_name" already exists in public scope
-        existing = MagicMock()
-        existing.custom_name = "display_name"
-        existing.enabled = True
-        existing.id = "t2"
-        existing.visibility = "public"
+        tool_update = _make_tool_update(name="fetch_user")
 
         db = MagicMock()
-        # The conflict check should query for "display_name" (the unchanged custom_name),
-        # NOT "new_internal_name"
-        with patch("mcpgateway.services.tool_service.get_for_update", side_effect=[tool, existing]):
+        with (
+            patch("mcpgateway.services.tool_service.get_for_update", return_value=tool),
+            patch.object(tool_service, "_check_tool_name_conflict", side_effect=ToolNameConflictError("fetch_user")) as check,
+        ):
             with pytest.raises(ToolNameConflictError):
                 await tool_service.update_tool(db, "t1", tool_update)
 
+        assert check.call_args.args[1] == "fetch_user"
+
     @pytest.mark.asyncio
-    async def test_update_tool_rename_with_divergent_custom_name_no_conflict(self, tool_service, mock_tool):
-        """When custom_name differs from name, renaming should succeed if custom_name has no conflict."""
+    async def test_update_tool_rename_moves_custom_name(self, tool_service, mock_tool):
+        """A rename through name alone sets custom_name, so the rename survives the flush."""
         tool = mock_tool
         tool.id = "t1"
-        tool.name = "internal_name"
-        tool.custom_name = "display_name"  # Diverges from name
+        tool.name = "get-user"
+        tool.custom_name = "get_user"
+        tool.gateway = None
+        tool.gateway_id = None
         tool.team_id = None
         tool.visibility = "public"
         tool.version = 1
 
-        tool_update = _make_tool_update(name="new_internal_name")
+        tool_update = _make_tool_update(name="fetch_user")
 
         db = MagicMock()
         with (
             patch("mcpgateway.services.tool_service.get_for_update", side_effect=[tool, None]),
             patch.object(tool_service, "_notify_tool_updated", AsyncMock()),
-            patch.object(tool_service, "convert_tool_to_read", return_value={"id": "t1", "name": "new_internal_name"}),
+            patch.object(tool_service, "convert_tool_to_read", return_value={"id": "t1", "name": "fetch-user"}),
         ):
             result = await tool_service.update_tool(db, "t1", tool_update)
 
         assert result is not None
-        assert tool.name == "new_internal_name"
-        assert tool.custom_name == "display_name"  # Should NOT have changed
+        assert tool.custom_name == "fetch_user"
         assert tool.version == 2
+
+    @pytest.mark.asyncio
+    async def test_update_tool_rename_strips_gateway_prefix(self, tool_service, mock_tool, mock_gateway):
+        """A gateway tool renamed with its prefixed name keeps one prefix."""
+        tool = mock_tool
+        tool.id = "t1"
+        tool.gateway = mock_gateway
+        tool.gateway_id = mock_gateway.id
+        tool.team_id = None
+        tool.visibility = "public"
+        tool.version = 1
+
+        tool_update = _make_tool_update(name=f"test-gateway{settings.gateway_tool_name_separator}new_tool")
+
+        db = MagicMock()
+        with (
+            patch("mcpgateway.services.tool_service.get_for_update", return_value=tool),
+            patch.object(tool_service, "_check_gateway_tool_invocation_name_conflict") as check,
+            patch.object(tool_service, "_notify_tool_updated", AsyncMock()),
+            patch.object(tool_service, "convert_tool_to_read", return_value={"id": "t1"}),
+        ):
+            await tool_service.update_tool(db, "t1", tool_update)
+
+        assert tool.custom_name == "new_tool"
+        check.assert_called_once()
 
     def test_check_tool_name_conflict_skips_team_without_team_id(self, tool_service):
         """When visibility is 'team' but team_id is None, should log warning and skip conflict check."""
@@ -11600,3 +11623,47 @@ class TestTokenExchangeDiscoveryInvocationIsolation:
             source = inspect.getsource(module)
             for forbidden in ("_resolve_discovery_header", "build_discovery_oauth_config", "GatewayServiceTokenCache", "get_client_credentials_token_response"):
                 assert forbidden not in source, f"{module.__name__} references {forbidden}"
+
+
+class TestUpdateToolRenameThroughName:
+    """A rename through ToolUpdate.name persists, because the stored name derives from custom_name."""
+
+    @pytest.fixture
+    def db_tools(self, test_db):
+        gateway = DbGateway(id="9a000000000000000000000000000001", name="weather_hub", slug="weather-hub", url="http://weather.example.com/mcp", capabilities={}, transport="SSE")
+        local = DbTool(id="9b000000000000000000000000000001", original_name="get_user", url="http://users.example.com/u", description="d", integration_type="REST", request_type="GET", input_schema={})
+        remote = DbTool(id="9b000000000000000000000000000002", original_name="get_forecast", url="http://weather.example.com/mcp", description="d", integration_type="MCP", request_type="SSE", input_schema={}, gateway=gateway)
+        test_db.add_all([gateway, local, remote])
+        test_db.commit()
+        yield local, remote
+        test_db.rollback()
+        for row in (local, remote, gateway):
+            test_db.delete(row)
+        test_db.commit()
+
+    @pytest.mark.asyncio
+    async def test_rename_local_tool_with_underscored_name(self, test_db, db_tools):
+        """A snake_case tool renamed through name is reachable under the new name."""
+        local, _ = db_tools
+        assert local.name == "get-user"
+
+        with patch.object(ToolService, "_notify_tool_updated", AsyncMock()):
+            await ToolService().update_tool(test_db, local.id, ToolUpdate(name="fetch_user"))
+        test_db.expire_all()
+
+        assert local.custom_name == "fetch_user"
+        assert local.name == "fetch-user"
+
+    @pytest.mark.asyncio
+    async def test_rename_gateway_tool_through_name(self, test_db, db_tools):
+        """A gateway tool renamed through its prefixed name keeps one gateway prefix."""
+        _, remote = db_tools
+        sep = settings.gateway_tool_name_separator
+        assert remote.name == f"weather-hub{sep}get-forecast"
+
+        with patch.object(ToolService, "_notify_tool_updated", AsyncMock()):
+            await ToolService().update_tool(test_db, remote.id, ToolUpdate(name=f"weather-hub{sep}daily_forecast"))
+        test_db.expire_all()
+
+        assert remote.custom_name == "daily_forecast"
+        assert remote.name == f"weather-hub{sep}daily-forecast"

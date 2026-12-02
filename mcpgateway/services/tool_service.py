@@ -8119,9 +8119,20 @@ class ToolService(BaseService):
             visibility_is_changing = tool_update.visibility is not None and tool_update.visibility.lower() != tool.visibility
             gateway_id = getattr(tool, "gateway_id", None)
             gateway_name = getattr(getattr(tool, "gateway", None), "name", None)
-            gateway_collision_check = isinstance(gateway_id, str) and bool(gateway_id) and isinstance(gateway_name, str) and (tool_update.custom_name is not None or visibility_is_changing)
+
+            # The stored name is always derived from custom_name (see set_custom_name_and_slug in db.py),
+            # so a rename through ``name`` alone must become a custom_name change or it is lost on flush.
+            custom_name_update = tool_update.custom_name
+            if name_is_changing and custom_name_update is None:
+                custom_name_update = tool_update.name
+                if isinstance(gateway_name, str) and gateway_name:
+                    gateway_prefix = f"{slugify(gateway_name)}{settings.gateway_tool_name_separator}"
+                    if custom_name_update.startswith(gateway_prefix):
+                        custom_name_update = custom_name_update[len(gateway_prefix) :]
+
+            gateway_collision_check = isinstance(gateway_id, str) and bool(gateway_id) and isinstance(gateway_name, str) and (custom_name_update is not None or visibility_is_changing)
             if gateway_collision_check:
-                final_custom_name = tool.custom_name if tool_update.custom_name is None else tool_update.custom_name
+                final_custom_name = tool.custom_name if custom_name_update is None else custom_name_update
                 invocation_name = build_gateway_tool_invocation_name(gateway_name, final_custom_name)
                 tool_visibility_ref = tool.visibility if tool_update.visibility is None else tool_update.visibility.lower()
                 self._check_gateway_tool_invocation_name_conflict(
@@ -8137,16 +8148,8 @@ class ToolService(BaseService):
             if name_is_changing:
                 # Always derive ownership fields from the DB record — never trust client-provided team_id/owner_email
                 tool_visibility_ref = tool.visibility if tool_update.visibility is None else tool_update.visibility.lower()
-                if tool_update.custom_name is not None:
-                    custom_name_ref = tool_update.custom_name
-                elif tool.name == tool.custom_name:
-                    custom_name_ref = tool_update.name  # custom_name will track the rename
-                else:
-                    custom_name_ref = tool.custom_name  # custom_name stays unchanged
                 if not gateway_collision_check:
-                    self._check_tool_name_conflict(db, custom_name_ref, tool_visibility_ref, tool.id, team_id=tool.team_id, owner_email=tool.owner_email)
-                if tool_update.custom_name is None and tool.name == tool.custom_name:
-                    tool.custom_name = tool_update.name
+                    self._check_tool_name_conflict(db, custom_name_update, tool_visibility_ref, tool.id, team_id=tool.team_id, owner_email=tool.owner_email)
                 tool.name = tool_update.name
 
             # Check for conflicts when visibility changes without a name change
@@ -8154,8 +8157,8 @@ class ToolService(BaseService):
                 new_visibility = tool_update.visibility.lower()
                 self._check_tool_name_conflict(db, tool.custom_name, new_visibility, tool.id, team_id=tool.team_id, owner_email=tool.owner_email)
 
-            if tool_update.custom_name is not None:
-                tool.custom_name = tool_update.custom_name
+            if custom_name_update is not None:
+                tool.custom_name = custom_name_update
             if tool_update.displayName is not None:
                 tool.display_name = tool_update.displayName
             url_is_changing = tool_update.url is not None and str(tool_update.url) != tool.url
