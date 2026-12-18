@@ -4051,6 +4051,7 @@ async def test_run_streamable_http_to_stdio_with_stdio_command(monkeypatch, tran
         def __init__(self, status_code=200, text='{"result":"ok"}'):
             self.status_code = status_code
             self.text = text
+            self.headers = {}
             self.request = real_httpx.Request("POST", "http://example.com/mcp")
 
     class FakeStreamResponse:
@@ -4100,6 +4101,124 @@ async def test_run_streamable_http_to_stdio_with_stdio_command(monkeypatch, tran
     assert any(write == b'{"result":"ok"}\n' for write in process.stdin.writes)
     assert any(write == b'{"msg":"hi"}\n' for write in process.stdin.writes)
     assert fake_client.post_calls[0][0].endswith("/mcp")
+
+
+def _streamable_bridge_fakes(monkeypatch, translate, stdout_lines, post_responses):
+    """Wire a fake subprocess and HTTP client for _run_streamable_http_to_stdio; return (proc, client)."""
+    # Third-Party
+    import httpx as real_httpx
+
+    setattr(translate, "httpx", real_httpx)
+    posts_done = asyncio.Event()
+
+    class Stdout:
+        def __init__(self):
+            self._lines = list(stdout_lines) + [b""]
+
+        async def readline(self):
+            line = self._lines.pop(0)
+            if not line:
+                posts_done.set()
+            return line
+
+    class Proc:
+        def __init__(self):
+            self.stdin = _DummyWriter()
+            self.stdout = Stdout()
+            self.returncode = 0
+
+        def terminate(self): ...
+
+        async def wait(self):
+            return 0
+
+    proc = Proc()
+
+    async def fake_create_subprocess_exec(*_a, **_k):
+        return proc
+
+    monkeypatch.setattr(translate.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+    class StreamResp:
+        request = real_httpx.Request("GET", "http://example.com/mcp")
+
+        async def __aenter__(self):
+            await posts_done.wait()
+            raise real_httpx.ConnectError("done", request=self.request)
+
+        async def __aexit__(self, *_a):  # pragma: no cover
+            return None
+
+    class Client:
+        def __init__(self):
+            self.post_headers: list[dict] = []
+            self.get_headers: list[dict] = []
+            self._responses = list(post_responses)
+
+        async def post(self, _url, content=None, headers=None):
+            self.post_headers.append(dict(headers or {}))
+            return self._responses.pop(0)
+
+        def stream(self, _method, _url, headers=None):
+            self.get_headers.append(dict(headers or {}))
+            return StreamResp()
+
+    client = Client()
+
+    # First-Party
+    import mcpgateway.services.http_client_service as http_client_service
+
+    class Ctx:
+        async def __aenter__(self):
+            return client
+
+        async def __aexit__(self, *_a):
+            return None
+
+    monkeypatch.setattr(http_client_service, "get_isolated_http_client", lambda **_k: Ctx())
+    return proc, client
+
+
+@pytest.mark.asyncio
+async def test_run_streamable_http_to_stdio_sends_transport_headers_and_session_id(monkeypatch, translate):
+    """POSTs carry Content-Type and Accept; the Mcp-Session-Id from initialize is sent on later requests."""
+    # Third-Party
+    import httpx as real_httpx
+
+    init_resp = real_httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}}, headers={"mcp-session-id": "sess-1"})
+    ack_resp = real_httpx.Response(202)
+    _proc, client = _streamable_bridge_fakes(
+        monkeypatch,
+        translate,
+        [b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n', b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'],
+        [init_resp, ack_resp],
+    )
+
+    with pytest.raises(real_httpx.ConnectError):
+        await translate._run_streamable_http_to_stdio("http://example.com/mcp", None, 5.0, "echo test", max_retries=2, initial_retry_delay=0.0)
+
+    first, second = client.post_headers
+    assert first["Content-Type"] == "application/json"
+    assert first["Accept"] == "application/json, text/event-stream"
+    assert "Mcp-Session-Id" not in first
+    assert second["Mcp-Session-Id"] == "sess-1"
+    assert client.get_headers[-1]["Mcp-Session-Id"] == "sess-1"
+
+
+@pytest.mark.asyncio
+async def test_run_streamable_http_to_stdio_unwraps_sse_post_response(monkeypatch, translate):
+    """A POST answered with an SSE body forwards only the JSON-RPC message data to the subprocess."""
+    # Third-Party
+    import httpx as real_httpx
+
+    sse_body = 'event: message\r\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\r\n\r\n'
+    sse_resp = real_httpx.Response(200, text=sse_body, headers={"content-type": "text/event-stream"})
+    proc, _client = _streamable_bridge_fakes(monkeypatch, translate, [b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'], [sse_resp])
+
+    with pytest.raises(real_httpx.ConnectError):
+        await translate._run_streamable_http_to_stdio("http://example.com/mcp", None, 5.0, "echo test", max_retries=1, initial_retry_delay=0.0)
+
+    assert proc.stdin.buffer == [b'{"jsonrpc":"2.0","id":1,"result":{}}\n']
 
 
 @pytest.mark.asyncio
@@ -4155,6 +4274,7 @@ async def test_run_streamable_http_to_stdio_form_encoded(monkeypatch, translate)
         def __init__(self, status_code, text):
             self.status_code = status_code
             self.text = text
+            self.headers = {}
             self.request = real_httpx.Request("POST", "http://example.com/mcp")
 
     class FakeClient:
@@ -4389,7 +4509,7 @@ async def test_run_streamable_http_to_stdio_read_stdout_skips_writing_empty_resp
         async def post(self, *_a, **_k):
             self.calls += 1
             if self.calls == 1:
-                return types.SimpleNamespace(status_code=200, text="")
+                return types.SimpleNamespace(status_code=200, text="", headers={})
             raise Exception("boom")
 
         def stream(self, *_a, **_k):  # pragma: no cover - closed by fake_gather

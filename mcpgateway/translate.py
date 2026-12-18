@@ -1635,6 +1635,46 @@ async def _run_streamable_http_to_stdio(
     if not process.stdin or not process.stdout:
         raise RuntimeError(f"Failed to create subprocess with stdin/stdout pipes for command: {stdio_command}")
 
+    session_id: Optional[str] = None
+
+    def _request_headers(accept: str) -> Dict[str, str]:
+        """Build per-request headers for the Streamable HTTP transport.
+
+        Args:
+            accept: Value for the Accept header.
+
+        Returns:
+            Dict[str, str]: Headers with Accept and, once known, Mcp-Session-Id.
+        """
+        request_headers = {**headers, "Accept": accept}
+        if session_id:
+            request_headers["Mcp-Session-Id"] = session_id
+        return request_headers
+
+    async def _write_post_response(response: httpx.Response) -> None:
+        """Write the JSON-RPC messages of a POST response to subprocess stdin.
+
+        Args:
+            response: The 200 response to a POST, with a JSON or an SSE body.
+        """
+        if not process.stdin:
+            return
+        if response.headers.get("content-type", "").lower().startswith("text/event-stream"):
+            messages: List[str] = []
+            current_event: Optional[SSEEvent] = None
+            for sse_line in [*response.text.splitlines(), ""]:
+                current_event, is_complete = SSEEvent.parse_sse_line(sse_line, current_event)
+                if is_complete and current_event:
+                    if current_event.event == "message":
+                        messages.append(current_event.data)
+                    current_event = None
+        else:
+            messages = [response.text] if response.text else []
+        for message in messages:
+            process.stdin.write((message + "\n").encode())
+            await process.stdin.drain()
+            LOGGER.debug(f"→ stdio: {message}")
+
     async def read_stdout(client: httpx.AsyncClient) -> None:
         """Read lines from subprocess stdout and POST to streamable HTTP endpoint.
 
@@ -1644,6 +1684,7 @@ async def _run_streamable_http_to_stdio(
         Raises:
             RuntimeError: If the process stdout stream is not available.
         """
+        nonlocal session_id
         if not process.stdout:
             raise RuntimeError("Process stdout not available")
 
@@ -1662,6 +1703,7 @@ async def _run_streamable_http_to_stdio(
 
             # POST the JSON-RPC request to the streamable HTTP endpoint
             try:
+                post_headers = _request_headers("application/json, text/event-stream")
                 if CONTENT_TYPE == "application/x-www-form-urlencoded":
                     # If text is JSON, parse and encode as form
                     try:
@@ -1669,16 +1711,17 @@ async def _run_streamable_http_to_stdio(
                         body = urlencode(payload)
                     except Exception:
                         body = text
-                    response = await client.post(url, content=body, headers=headers)
+                    post_headers["Content-Type"] = CONTENT_TYPE
+                    response = await client.post(url, content=body, headers=post_headers)
                 else:
-                    response = await client.post(url, content=text, headers=headers)
+                    post_headers["Content-Type"] = "application/json"
+                    response = await client.post(url, content=text, headers=post_headers)
+                if response.headers.get("mcp-session-id"):
+                    session_id = response.headers["mcp-session-id"]
                 if response.status_code == 200:
-                    # Handle JSON response
-                    response_data = response.text
-                    if response_data and process.stdin:
-                        process.stdin.write((response_data + "\n").encode())
-                        await process.stdin.drain()
-                        LOGGER.debug(f"→ stdio: {response_data}")
+                    await _write_post_response(response)
+                elif response.status_code == 202:
+                    LOGGER.debug("Streamable HTTP endpoint accepted the message")
                 else:
                     LOGGER.warning(f"Streamable HTTP endpoint returned {response.status_code}: {response.text}")
             except Exception as e:
@@ -1703,7 +1746,7 @@ async def _run_streamable_http_to_stdio(
 
                 # For streamable HTTP, we need to handle both SSE streams and JSON responses
                 # Try SSE first (for stateful sessions or when SSE is preferred)
-                async with client.stream("GET", url, headers={"Accept": "text/event-stream"}) as response:
+                async with client.stream("GET", url, headers=_request_headers("text/event-stream")) as response:
                     if response.status_code != 200:
                         if httpx:
                             raise httpx.HTTPStatusError(f"Streamable HTTP endpoint returned {response.status_code}", request=response.request, response=response)
